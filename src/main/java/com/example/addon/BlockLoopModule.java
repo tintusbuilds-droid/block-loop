@@ -29,6 +29,9 @@ import net.minecraft.world.phys.HitResult;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import static meteordevelopment.meteorclient.MeteorClient.mc;
 
@@ -39,6 +42,8 @@ public class BlockLoopModule extends Module {
         final BlockPos walk;
         BlockPos look;
         boolean holdCamera;
+        boolean camSet;
+        float camYaw, camPitch;
 
         PathPoint(BlockPos walk, BlockPos look) {
             this.walk = walk;
@@ -185,7 +190,7 @@ public class BlockLoopModule extends Module {
 
         holdCameraKey = sgControl.add(new KeybindSetting.Builder()
             .name("kamera-stillhalten")
-            .description("Markiert den zuletzt gespeicherten Punkt: Beim Anlaufen dieses Punktes bleibt die Kamera starr und dreht nicht in Laufrichtung. Nochmal drücken entfernt die Markierung.")
+            .description("Speichert die aktuelle Blickrichtung für den zuletzt gespeicherten Punkt. Beim Anlaufen dieses Punktes dreht die Kamera dorthin und bleibt starr. Nochmal drücken ohne die Kamera zu bewegen entfernt es, mit neuer Blickrichtung wird sie aktualisiert.")
             .defaultValue(Keybind.none())
             .action(this::toggleHoldCamera)
             .build());
@@ -372,8 +377,16 @@ public class BlockLoopModule extends Module {
                 holdPitch = player.getXRot();
                 holdingCamera = true;
             }
-            player.setYRot(holdYaw);
-            player.setXRot(holdPitch);
+            if (point.camSet) {
+                // Sanft zur gespeicherten Blickrichtung drehen und dort halten.
+                rotateYawPitch(point.camYaw, point.camPitch, player);
+                holdYaw = player.getYRot();
+                holdPitch = player.getXRot();
+            } else {
+                // Alte Markierung ohne Richtung: aktuelle Blickrichtung halten.
+                player.setYRot(holdYaw);
+                player.setXRot(holdPitch);
+            }
         } else {
             holdingCamera = false;
             if (haveLastPos) updateViewWhileWalking(point, player);
@@ -568,7 +581,11 @@ public class BlockLoopModule extends Module {
 
     private String encode(PathPoint point) {
         String text = "Laufen + Stehen: " + point.walk.toShortString() + " | Angucken: " + point.look.toShortString();
-        if (point.holdCamera) text += " | Kamera: still";
+        if (point.holdCamera) {
+            text += point.camSet
+                ? String.format(Locale.ROOT, " | Kamera: still (Yaw %.1f, Pitch %.1f)", point.camYaw, point.camPitch)
+                : " | Kamera: still";
+        }
         return text;
     }
 
@@ -594,7 +611,24 @@ public class BlockLoopModule extends Module {
         if (look == null) look = walk;
 
         PathPoint point = new PathPoint(walk, look);
-        point.holdCamera = parts.length > 2 && parts[2].toLowerCase().contains("still");
+        if (parts.length > 2 && parts[2].toLowerCase().contains("still")) {
+            point.holdCamera = true;
+            Matcher matcher = Pattern.compile("-?\\d+(?:\\.\\d+)?").matcher(parts[2]);
+            float[] values = new float[2];
+            int found = 0;
+            while (found < 2 && matcher.find()) {
+                try {
+                    values[found++] = Float.parseFloat(matcher.group());
+                } catch (NumberFormatException e) {
+                    break;
+                }
+            }
+            if (found == 2) {
+                point.camSet = true;
+                point.camYaw = values[0];
+                point.camPitch = values[1];
+            }
+        }
         return point;
     }
 
@@ -674,6 +708,9 @@ public class BlockLoopModule extends Module {
     }
 
     public void toggleHoldCamera() {
+        LocalPlayer player = mc.player;
+        if (player == null) return;
+
         syncActiveCategory();
         List<PathPoint> list = categories.get(activeCategory);
         if (list.isEmpty()) {
@@ -682,10 +719,25 @@ public class BlockLoopModule extends Module {
         }
 
         PathPoint last = list.get(list.size() - 1);
-        last.holdCamera = !last.holdCamera;
+        float yaw = wrap(player.getYRot());
+        float pitch = player.getXRot();
+
+        boolean sameView = last.holdCamera && last.camSet
+            && Math.abs(wrap(yaw - last.camYaw)) < 1.0f && Math.abs(pitch - last.camPitch) < 1.0f;
+
+        if (sameView) {
+            last.holdCamera = false;
+            last.camSet = false;
+            info("Kamera stillhalten für Punkt %d (Kategorie %d): AUS.", list.size(), activeCategory + 1);
+        } else {
+            last.holdCamera = true;
+            last.camSet = true;
+            last.camYaw = yaw;
+            last.camPitch = pitch;
+            info("Kamera stillhalten für Punkt %d (Kategorie %d): Yaw %.1f, Pitch %.1f.",
+                list.size(), activeCategory + 1, yaw, pitch);
+        }
         writeCategory(activeCategory);
-        info("Kamera stillhalten für Punkt %d (Kategorie %d): %s.",
-            list.size(), activeCategory + 1, last.holdCamera ? "AN" : "AUS");
     }
 
     public void startLoop() {
