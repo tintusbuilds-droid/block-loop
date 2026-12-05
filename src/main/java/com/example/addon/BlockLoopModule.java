@@ -39,15 +39,25 @@ public class BlockLoopModule extends Module {
     private static final int CATEGORY_COUNT = 4;
 
     private static final class PathPoint {
-        final BlockPos walk;
-        BlockPos look;
-        boolean holdCamera;
-        boolean camSet;
-        float camYaw, camPitch;
+        final BlockPos walk;   // null bei Kamera-Still-Einträgen
+        BlockPos look;         // null bei Kamera-Still-Einträgen
+        final boolean camera;
+        final float camYaw, camPitch;
 
         PathPoint(BlockPos walk, BlockPos look) {
             this.walk = walk;
             this.look = look;
+            this.camera = false;
+            this.camYaw = 0.0f;
+            this.camPitch = 0.0f;
+        }
+
+        PathPoint(float camYaw, float camPitch) {
+            this.walk = null;
+            this.look = null;
+            this.camera = true;
+            this.camYaw = camYaw;
+            this.camPitch = camPitch;
         }
     }
 
@@ -71,9 +81,11 @@ public class BlockLoopModule extends Module {
     private float descentYaw, descentPitch;
     private double postDescentDistance;
 
-    // Kamera stillhalten (pro Punkt)
+    // Kamera stillhalten (eigene Einträge in der Reihe)
     private boolean holdingCamera;
     private float holdYaw, holdPitch;
+    private boolean holdTargetSet;
+    private float holdTargetYaw, holdTargetPitch;
 
     // ---- Einstellungen ----
     private final SettingGroup sgControl = settings.createGroup("Steuerung");
@@ -190,9 +202,9 @@ public class BlockLoopModule extends Module {
 
         holdCameraKey = sgControl.add(new KeybindSetting.Builder()
             .name("kamera-stillhalten")
-            .description("Speichert die aktuelle Blickrichtung für den zuletzt gespeicherten Punkt. Beim Anlaufen dieses Punktes dreht die Kamera dorthin und bleibt starr. Nochmal drücken ohne die Kamera zu bewegen entfernt es, mit neuer Blickrichtung wird sie aktualisiert.")
+            .description("Fügt einen eigenen Kamera-Still-Eintrag in die Reihe ein und speichert die aktuelle Blickrichtung. Der Weg zum nächsten Punkt läuft dann mit starrer Kamera, danach wird dieser Punkt normal angeguckt.")
             .defaultValue(Keybind.none())
-            .action(this::toggleHoldCamera)
+            .action(this::addCameraHold)
             .build());
 
         toggleLoopKey = sgControl.add(new KeybindSetting.Builder()
@@ -259,6 +271,7 @@ public class BlockLoopModule extends Module {
     @Override
     public void onDeactivate() {
         holdingCamera = false;
+        holdTargetSet = false;
         releaseRightClick();
         stopLoop();
     }
@@ -279,11 +292,34 @@ public class BlockLoopModule extends Module {
         }
         if (currentPoint >= list.size()) currentPoint = 0;
 
+        // Kamera-Still-Einträge sind keine Laufpunkte: Blickrichtung merken, sofort weiter zum nächsten Eintrag.
+        int guard = 0;
+        while (list.get(currentPoint).camera) {
+            if (guard++ >= list.size()) {
+                info("Kategorie %d hat keinen Laufen + Stehen Punkt.", activeCategory + 1);
+                stopLoop();
+                return;
+            }
+            PathPoint marker = list.get(currentPoint);
+            holdTargetYaw = marker.camYaw;
+            holdTargetPitch = marker.camPitch;
+            holdTargetSet = true;
+            initialCenterPending = false;
+            info("Punkt %d/%d: Kamera Still (Yaw %.1f, Pitch %.1f) -> nächster Weg mit starrer Kamera.",
+                currentPoint + 1, list.size(), marker.camYaw, marker.camPitch);
+            currentPoint++;
+            if (currentPoint >= list.size()) {
+                currentPoint = 0;
+                info("Kategorie %d komplett abgefahren -> wieder von vorne.", activeCategory + 1);
+            }
+            announcedPoint = -1;
+        }
+
         PathPoint point = list.get(currentPoint);
         if (announcedPoint != currentPoint) {
             announcedPoint = currentPoint;
             info("Punkt %d/%d: Laufen + Stehen zu %s%s.", currentPoint + 1, list.size(), point.walk.toShortString(),
-                point.holdCamera ? " (Kamera still)" : "");
+                holdTargetSet ? " (Kamera starr)" : "");
         }
 
         if (walking) tickWalking(point, player);
@@ -358,6 +394,7 @@ public class BlockLoopModule extends Module {
             descentFreeze = false;
             postDescentDistance = 0.0;
             holdingCamera = false;
+            holdTargetSet = false;
             info("Punkt %d/%d erreicht -> Angucken wird aktiviert.", currentPoint + 1, categories.get(activeCategory).size());
 
             lastPlayerY = player.getEyeY();
@@ -371,24 +408,19 @@ public class BlockLoopModule extends Module {
             haveLastPos = false;
         }
 
-        if (point.holdCamera) {
+        if (holdTargetSet) {
             if (!holdingCamera) {
                 holdYaw = player.getYRot();
                 holdPitch = player.getXRot();
                 holdingCamera = true;
             }
-            if (point.camSet) {
-                // Sanft zur gespeicherten Blickrichtung drehen und dort halten.
-                rotateYawPitch(point.camYaw, point.camPitch, player);
-                holdYaw = player.getYRot();
-                holdPitch = player.getXRot();
-            } else {
-                // Alte Markierung ohne Richtung: aktuelle Blickrichtung halten.
-                player.setYRot(holdYaw);
-                player.setXRot(holdPitch);
-            }
+            // Sanft zur gespeicherten Blickrichtung drehen und dort halten, bis der Punkt erreicht ist.
+            rotateYawPitch(holdTargetYaw, holdTargetPitch, player);
+            holdYaw = player.getYRot();
+            holdPitch = player.getXRot();
         } else {
             holdingCamera = false;
+            holdTargetSet = false;
             if (haveLastPos) updateViewWhileWalking(point, player);
         }
         lastX = player.getX();
@@ -449,6 +481,7 @@ public class BlockLoopModule extends Module {
         descentFreeze = false;
         postDescentDistance = 0.0;
         holdingCamera = false;
+        holdTargetSet = false;
     }
 
     /**
@@ -563,7 +596,17 @@ public class BlockLoopModule extends Module {
             return;
         }
 
-        PathPoint last = list.get(list.size() - 1);
+        PathPoint last = null;
+        for (int i = list.size() - 1; i >= 0; i--) {
+            if (!list.get(i).camera) {
+                last = list.get(i);
+                break;
+            }
+        }
+        if (last == null) {
+            info("Bitte zuerst einen Laufen + Stehen Punkt speichern.");
+            return;
+        }
         last.look = blockHit.getBlockPos().immutable();
         writeCategory(activeCategory);
         info("Angucken gespeichert: Kategorie %d (%s) -> %s für Punkt %d.",
@@ -580,17 +623,21 @@ public class BlockLoopModule extends Module {
     }
 
     private String encode(PathPoint point) {
-        String text = "Laufen + Stehen: " + point.walk.toShortString() + " | Angucken: " + point.look.toShortString();
-        if (point.holdCamera) {
-            text += point.camSet
-                ? String.format(Locale.ROOT, " | Kamera: still (Yaw %.1f, Pitch %.1f)", point.camYaw, point.camPitch)
-                : " | Kamera: still";
+        if (point.camera) {
+            return String.format(Locale.ROOT, "Kamera Still: Yaw %.1f, Pitch %.1f", point.camYaw, point.camPitch);
         }
-        return text;
+        return "Laufen + Stehen: " + point.walk.toShortString() + " | Angucken: " + point.look.toShortString();
     }
 
     private PathPoint decode(String text) {
         if (text == null) return null;
+
+        String trimmed = text.trim();
+        if (trimmed.toLowerCase().startsWith("kamera")) {
+            float[] angles = parseAngles(trimmed);
+            return angles == null ? null : new PathPoint(angles[0], angles[1]);
+        }
+
         String[] parts = text.split("\\|");
 
         if (parts.length == 1) {
@@ -609,27 +656,21 @@ public class BlockLoopModule extends Module {
         BlockPos look = parsePos(lookPart);
         if (walk == null) return null;
         if (look == null) look = walk;
+        return new PathPoint(walk, look);
+    }
 
-        PathPoint point = new PathPoint(walk, look);
-        if (parts.length > 2 && parts[2].toLowerCase().contains("still")) {
-            point.holdCamera = true;
-            Matcher matcher = Pattern.compile("-?\\d+(?:\\.\\d+)?").matcher(parts[2]);
-            float[] values = new float[2];
-            int found = 0;
-            while (found < 2 && matcher.find()) {
-                try {
-                    values[found++] = Float.parseFloat(matcher.group());
-                } catch (NumberFormatException e) {
-                    break;
-                }
-            }
-            if (found == 2) {
-                point.camSet = true;
-                point.camYaw = values[0];
-                point.camPitch = values[1];
+    private float[] parseAngles(String text) {
+        Matcher matcher = Pattern.compile("-?\\d+(?:\\.\\d+)?").matcher(text);
+        float[] values = new float[2];
+        int found = 0;
+        while (found < 2 && matcher.find()) {
+            try {
+                values[found++] = Float.parseFloat(matcher.group());
+            } catch (NumberFormatException e) {
+                return null;
             }
         }
-        return point;
+        return found == 2 ? values : null;
     }
 
     private BlockPos parsePos(String text) {
@@ -676,6 +717,7 @@ public class BlockLoopModule extends Module {
         haveLastPos = false;
         initialCenterPending = true;
         holdingCamera = false;
+        holdTargetSet = false;
         descentFreeze = false;
         postDescentDistance = 0.0;
     }
@@ -707,37 +749,19 @@ public class BlockLoopModule extends Module {
         }
     }
 
-    public void toggleHoldCamera() {
+    public void addCameraHold() {
         LocalPlayer player = mc.player;
         if (player == null) return;
 
         syncActiveCategory();
-        List<PathPoint> list = categories.get(activeCategory);
-        if (list.isEmpty()) {
-            info("Bitte zuerst einen Laufen + Stehen Punkt speichern.");
-            return;
-        }
-
-        PathPoint last = list.get(list.size() - 1);
         float yaw = wrap(player.getYRot());
         float pitch = player.getXRot();
 
-        boolean sameView = last.holdCamera && last.camSet
-            && Math.abs(wrap(yaw - last.camYaw)) < 1.0f && Math.abs(pitch - last.camPitch) < 1.0f;
-
-        if (sameView) {
-            last.holdCamera = false;
-            last.camSet = false;
-            info("Kamera stillhalten für Punkt %d (Kategorie %d): AUS.", list.size(), activeCategory + 1);
-        } else {
-            last.holdCamera = true;
-            last.camSet = true;
-            last.camYaw = yaw;
-            last.camPitch = pitch;
-            info("Kamera stillhalten für Punkt %d (Kategorie %d): Yaw %.1f, Pitch %.1f.",
-                list.size(), activeCategory + 1, yaw, pitch);
-        }
+        List<PathPoint> list = categories.get(activeCategory);
+        list.add(new PathPoint(yaw, pitch));
         writeCategory(activeCategory);
+        info("Kamera Still gespeichert: Kategorie %d (%s) -> Yaw %.1f, Pitch %.1f. Eintrag %d.",
+            activeCategory + 1, categoryNames[activeCategory].get(), yaw, pitch, list.size());
     }
 
     public void startLoop() {
@@ -753,6 +777,7 @@ public class BlockLoopModule extends Module {
         goalSet = false;
         walking = true;
         holdingCamera = false;
+        holdTargetSet = false;
         lookTicks = 0;
         if (mc.options != null) mc.options.keyAttack.setDown(false);
     }
@@ -775,7 +800,9 @@ public class BlockLoopModule extends Module {
     public List<BlockPos> getBlocks() {
         syncActiveCategory();
         List<BlockPos> result = new ArrayList<>();
-        for (PathPoint point : categories.get(activeCategory)) result.add(point.walk);
+        for (PathPoint point : categories.get(activeCategory)) {
+            if (!point.camera) result.add(point.walk);
+        }
         return result;
     }
 
