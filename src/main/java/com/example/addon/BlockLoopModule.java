@@ -38,6 +38,7 @@ public class BlockLoopModule extends Module {
     private static final class PathPoint {
         final BlockPos walk;
         BlockPos look;
+        boolean holdCamera;
 
         PathPoint(BlockPos walk, BlockPos look) {
             this.walk = walk;
@@ -65,10 +66,9 @@ public class BlockLoopModule extends Module {
     private float descentYaw, descentPitch;
     private double postDescentDistance;
 
-    // Blick-Sperre (Hotkey)
-    private boolean viewLocked;
-    private float lockYaw, lockPitch;
-    private BlockPos lastLookBlock;
+    // Kamera stillhalten (pro Punkt)
+    private boolean holdingCamera;
+    private float holdYaw, holdPitch;
 
     // ---- Einstellungen ----
     private final SettingGroup sgControl = settings.createGroup("Steuerung");
@@ -86,8 +86,7 @@ public class BlockLoopModule extends Module {
     private final Setting<Keybind> saveWalkKey;
     private final Setting<Keybind> saveLookKey;
     private final Setting<Keybind> toggleLoopKey;
-    private final Setting<Keybind> lockViewKey;
-    private final Setting<Boolean> lockSnapToLastLook;
+    private final Setting<Keybind> holdCameraKey;
 
     private final Setting<String>[] categoryNames;
     private final Setting<List<String>>[] savedPoints;
@@ -184,17 +183,11 @@ public class BlockLoopModule extends Module {
             .action(this::saveLookPoint)
             .build());
 
-        lockViewKey = sgControl.add(new KeybindSetting.Builder()
+        holdCameraKey = sgControl.add(new KeybindSetting.Builder()
             .name("kamera-stillhalten")
-            .description("Kamera stillhalten: Fixiert die Blickrichtung starr. Nochmal drücken hebt es wieder auf.")
+            .description("Markiert den zuletzt gespeicherten Punkt: Beim Anlaufen dieses Punktes bleibt die Kamera starr und dreht nicht in Laufrichtung. Nochmal drücken entfernt die Markierung.")
             .defaultValue(Keybind.none())
-            .action(this::toggleViewLock)
-            .build());
-
-        lockSnapToLastLook = sgControl.add(new BoolSetting.Builder()
-            .name("kamera-zum-letzten-blick")
-            .description("Beim Aktivieren der Sperre zuerst zum zuletzt angeguckten Block drehen und dann dort starr bleiben. Sonst bleibt der Blick genau da, wo er gerade ist.")
-            .defaultValue(false)
+            .action(this::toggleHoldCamera)
             .build());
 
         toggleLoopKey = sgControl.add(new KeybindSetting.Builder()
@@ -260,7 +253,7 @@ public class BlockLoopModule extends Module {
 
     @Override
     public void onDeactivate() {
-        viewLocked = false;
+        holdingCamera = false;
         releaseRightClick();
         stopLoop();
     }
@@ -269,11 +262,6 @@ public class BlockLoopModule extends Module {
     private void onTick(TickEvent.Post event) {
         LocalPlayer player = mc.player;
         if (player == null || mc.level == null) return;
-
-        if (viewLocked) {
-            player.setYRot(lockYaw);
-            player.setXRot(lockPitch);
-        }
 
         syncActiveCategory();
         if (!running) return;
@@ -289,7 +277,8 @@ public class BlockLoopModule extends Module {
         PathPoint point = list.get(currentPoint);
         if (announcedPoint != currentPoint) {
             announcedPoint = currentPoint;
-            info("Punkt %d/%d: Laufen + Stehen zu %s.", currentPoint + 1, list.size(), point.walk.toShortString());
+            info("Punkt %d/%d: Laufen + Stehen zu %s%s.", currentPoint + 1, list.size(), point.walk.toShortString(),
+                point.holdCamera ? " (Kamera still)" : "");
         }
 
         if (walking) tickWalking(point, player);
@@ -300,22 +289,22 @@ public class BlockLoopModule extends Module {
     private void onTickPre(TickEvent.Pre event) {
         // Gefrorene Blickrichtung schon vor dem Spieler-Tick setzen, damit die Kamera nicht zwischen zwei Werten ruckelt.
         LocalPlayer player = mc.player;
-        if (player == null) return;
-        if (viewLocked) {
-            player.setYRot(lockYaw);
-            player.setXRot(lockPitch);
+        if (player == null || !running || !walking) return;
+        if (holdingCamera) {
+            player.setYRot(holdYaw);
+            player.setXRot(holdPitch);
             return;
         }
-        if (!running || !walking || !descentFreeze) return;
+        if (!descentFreeze) return;
         player.setYRot(descentYaw);
         player.setXRot(descentPitch);
     }
 
     @EventHandler
     private void onRender3d(Render3DEvent event) {
-        if (viewLocked && mc.player != null) {
-            mc.player.setYRot(lockYaw);
-            mc.player.setXRot(lockPitch);
+        if (running && walking && holdingCamera && mc.player != null) {
+            mc.player.setYRot(holdYaw);
+            mc.player.setXRot(holdPitch);
         }
 
         // Beim Start einmal direkt zur Blockmitte des aktuellen Angucken-Ziels drehen.
@@ -363,6 +352,7 @@ public class BlockLoopModule extends Module {
             lookFinished = false;
             descentFreeze = false;
             postDescentDistance = 0.0;
+            holdingCamera = false;
             info("Punkt %d/%d erreicht -> Angucken wird aktiviert.", currentPoint + 1, categories.get(activeCategory).size());
 
             lastPlayerY = player.getEyeY();
@@ -376,7 +366,18 @@ public class BlockLoopModule extends Module {
             haveLastPos = false;
         }
 
-        if (haveLastPos) updateViewWhileWalking(point, player);
+        if (point.holdCamera) {
+            if (!holdingCamera) {
+                holdYaw = player.getYRot();
+                holdPitch = player.getXRot();
+                holdingCamera = true;
+            }
+            player.setYRot(holdYaw);
+            player.setXRot(holdPitch);
+        } else {
+            holdingCamera = false;
+            if (haveLastPos) updateViewWhileWalking(point, player);
+        }
         lastX = player.getX();
         lastZ = player.getZ();
         lastPlayerY = player.getEyeY();
@@ -389,7 +390,7 @@ public class BlockLoopModule extends Module {
         if (goalSet) goalProcess.setGoal(null);
         goalSet = false;
 
-        if (!viewLocked) smoothLookAt(point.look, player);
+        smoothLookAt(point.look, player);
         lookTicks++;
 
         int size = categories.get(activeCategory).size();
@@ -400,9 +401,8 @@ public class BlockLoopModule extends Module {
         float yawDiff = Math.abs(wrap(yawTo(point.look, player) - player.getYRot()));
         float pitchDiff = Math.abs(pitchTo(point.look, player) - player.getXRot());
 
-        if (!lookFinished && (viewLocked || (yawDiff <= 2.0f && pitchDiff <= 2.0f))) {
+        if (!lookFinished && yawDiff <= 2.0f && pitchDiff <= 2.0f) {
             lookFinished = true;
-            if (!viewLocked) lastLookBlock = point.look;
             postLookWaitTicks = 0;
             info("Punkt %d/%d: Angucken fertig -> eingestellte Wartezeit warten.", currentPoint + 1, size);
         }
@@ -435,6 +435,7 @@ public class BlockLoopModule extends Module {
         haveLastPos = false;
         descentFreeze = false;
         postDescentDistance = 0.0;
+        holdingCamera = false;
     }
 
     /**
@@ -442,8 +443,6 @@ public class BlockLoopModule extends Module {
      * dagegen festgehalten (und noch ein Stück nach der Landung), damit die Kamera nicht herumzuckt.
      */
     private void updateViewWhileWalking(PathPoint point, LocalPlayer player) {
-        if (viewLocked) return;
-
         double dx = player.getX() - lastX;
         double dz = player.getZ() - lastZ;
         double dy = player.getEyeY() - lastPlayerY;
@@ -553,7 +552,6 @@ public class BlockLoopModule extends Module {
 
         PathPoint last = list.get(list.size() - 1);
         last.look = blockHit.getBlockPos().immutable();
-        lastLookBlock = last.look;
         writeCategory(activeCategory);
         info("Angucken gespeichert: Kategorie %d (%s) -> %s für Punkt %d.",
             activeCategory + 1, categoryNames[activeCategory].get(), last.look.toShortString(), list.size());
@@ -569,7 +567,9 @@ public class BlockLoopModule extends Module {
     }
 
     private String encode(PathPoint point) {
-        return "Laufen + Stehen: " + point.walk.toShortString() + " | Angucken: " + point.look.toShortString();
+        String text = "Laufen + Stehen: " + point.walk.toShortString() + " | Angucken: " + point.look.toShortString();
+        if (point.holdCamera) text += " | Kamera: still";
+        return text;
     }
 
     private PathPoint decode(String text) {
@@ -592,7 +592,10 @@ public class BlockLoopModule extends Module {
         BlockPos look = parsePos(lookPart);
         if (walk == null) return null;
         if (look == null) look = walk;
-        return new PathPoint(walk, look);
+
+        PathPoint point = new PathPoint(walk, look);
+        point.holdCamera = parts.length > 2 && parts[2].toLowerCase().contains("still");
+        return point;
     }
 
     private BlockPos parsePos(String text) {
@@ -638,6 +641,7 @@ public class BlockLoopModule extends Module {
         announcedPoint = -1;
         haveLastPos = false;
         initialCenterPending = true;
+        holdingCamera = false;
         descentFreeze = false;
         postDescentDistance = 0.0;
     }
@@ -669,25 +673,19 @@ public class BlockLoopModule extends Module {
         }
     }
 
-    public void toggleViewLock() {
-        LocalPlayer player = mc.player;
-        if (player == null) return;
-
-        if (viewLocked) {
-            viewLocked = false;
-            info("Blick-Sperre aus.");
+    public void toggleHoldCamera() {
+        syncActiveCategory();
+        List<PathPoint> list = categories.get(activeCategory);
+        if (list.isEmpty()) {
+            info("Bitte zuerst einen Laufen + Stehen Punkt speichern.");
             return;
         }
 
-        if (lockSnapToLastLook.get() && lastLookBlock != null) {
-            player.setYRot(yawTo(lastLookBlock, player));
-            player.setXRot(pitchTo(lastLookBlock, player));
-        }
-
-        lockYaw = player.getYRot();
-        lockPitch = player.getXRot();
-        viewLocked = true;
-        info("Blick-Sperre an: Blick bleibt starr (Yaw %.1f, Pitch %.1f).", lockYaw, lockPitch);
+        PathPoint last = list.get(list.size() - 1);
+        last.holdCamera = !last.holdCamera;
+        writeCategory(activeCategory);
+        info("Kamera stillhalten für Punkt %d (Kategorie %d): %s.",
+            list.size(), activeCategory + 1, last.holdCamera ? "AN" : "AUS");
     }
 
     public void startLoop() {
@@ -702,6 +700,7 @@ public class BlockLoopModule extends Module {
         running = false;
         goalSet = false;
         walking = true;
+        holdingCamera = false;
         lookTicks = 0;
         if (mc.options != null) mc.options.keyAttack.setDown(false);
     }
