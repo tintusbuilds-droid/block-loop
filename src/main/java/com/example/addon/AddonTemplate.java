@@ -8,6 +8,7 @@ import meteordevelopment.meteorclient.systems.modules.Modules;
 
 public class AddonTemplate extends MeteorAddon {
     public static final Category CATEGORY = new Category("BlockLoop");
+    public static final Category COBBLE_CATEGORY = new Category("Cobble-Breaker");
     public static final Category FISH_CATEGORY = new Category("Auto-Fish");
     public static final Category PICKUP_CATEGORY = new Category("Auto-Pickup");
 
@@ -17,6 +18,7 @@ public class AddonTemplate extends MeteorAddon {
         Modules.get().add(module);
         Commands.add(new BlockLoopCommand(module));
 
+        Modules.get().add(new CobbleBreakerModule());
         Modules.get().add(new AutoFishModule());
         Modules.get().add(new FishDebugModule());
         Modules.get().add(new AutoPickupModule());
@@ -25,6 +27,7 @@ public class AddonTemplate extends MeteorAddon {
     @Override
     public void onRegisterCategories() {
         Modules.registerCategory(CATEGORY);
+        Modules.registerCategory(COBBLE_CATEGORY);
         Modules.registerCategory(FISH_CATEGORY);
         Modules.registerCategory(PICKUP_CATEGORY);
     }
